@@ -1,0 +1,27 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    // Одна строка на профиль: scores/<номер игрока>_<номер профиля>
+    match /scores/{row} {
+      function mine() { return request.auth != null && row.matches(request.auth.uid + '_p[a-z0-9]{4,24}'); }
+      // Больше этого честно не набрать: звёзды, марафон, 15 наград и задания дня с начала декабря 2026
+      function days() { return (request.time.toMillis() - 1796083200000) / 86400000 + 2; }
+      function valid(d) {
+        return d.keys().hasOnly(['name', 'ava', 'hat', 'rating', 'stars', 'mar', 'at'])
+          && d.keys().hasAll(['name', 'ava', 'hat', 'rating', 'stars', 'mar', 'at'])
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 16
+          && d.ava in ['penguin', 'bear', 'bunny', 'cat', 'frog', 'fox']
+          && d.hat in ['', 'cap', 'flower', 'phones', 'chef', 'wizard', 'crown']
+          && d.stars is int && d.stars >= 0 && d.stars <= 216
+          && d.mar is int && d.mar >= 0 && d.mar <= 120
+          && d.rating is int && d.rating >= 0
+          && d.rating <= d.stars * 17 + d.mar * 20 + 375 + days() * 45
+          && d.at == request.time;
+      }
+      allow get: if true;
+      allow list: if request.query.limit <= 50;
+      allow create, update: if mine() && valid(request.resource.data);
+      allow delete: if mine();
+    }
+  }
+}

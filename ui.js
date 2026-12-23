@@ -13,23 +13,37 @@ const ava = (p, cls = '') => `<img class="ava ${cls}" alt="" src="${portrait(p.a
 const toast = (t, icon = '') => { const d = document.createElement('div'); d.innerHTML = icon; d.append(t); $('toasts').append(d); setTimeout(() => d.remove(), 3600); };
 const celebrate = a => { a.ach.forEach(n => toast(`Награда: ${n}`, ICON.star)); if (a.rank) toast(`Новый ранг: ${a.rank}!`, ICON.star); };
 
-/* ---------- Общая таблица (только на странице Claude, где есть база) ---------- */
+/* ---------- Общая таблица: на сайте Firebase, на странице Claude её собственная база ---------- */
 const Online = (() => {
+  // Это открытые данные сайта, а не секрет: записи защищены правилами из firestore.rules
+  const FIREBASE = { projectId: 'smekalia-da90', appId: '1:428286773019:web:2f622a8c6a2f164ac335be', apiKey: 'AIzaSyD63imxmzhBxE1X-rb5uOFo5ZToyrn8-Ug', authDomain: 'smekalia-da90.firebaseapp.com' };
+  const SDK = 'https://www.gstatic.com/firebasejs/13.5.1/firebase-';
   let ready = null, timer = 0;
   const limit = (pr, ms = 10000) => Promise.race([pr, new Promise((_, no) => setTimeout(() => no(new Error('timeout')), ms))]);
-  const open = () => ready = ready || (async () => {
-    if (!window.claude || !window.claude.use) return null;
-    const [db, user] = await Promise.all([window.claude.use('db'), window.claude.use('user')]); if (!db || !user) return null;
-    const id = await user.id(); return id ? { db, id } : null;
-  })().catch(() => null);
-  const push = async p => { const o = await limit(open()); if (!o) return false; await limit(o.db.doc('scores/' + o.id).set({ name: p.name, ava: p.ava, hat: p.hat, rating: Store.rating(p), stars: Store.starsOf(p), mar: p.mar })); return true; };
+  const line = p => ({ name: p.name, ava: p.ava, hat: p.hat, rating: Store.rating(p), stars: Store.starsOf(p), mar: p.mar });
+  const inClaude = async () => {
+    const [db, user] = await Promise.all([window.claude.use('db'), window.claude.use('user')]), id = db && user && await user.id(); if (!id) return null;
+    return { push: p => db.doc('scores/' + id).set(line(p)), drop: () => db.doc('scores/' + id).delete(), top: async () => (await db.collection('scores').orderBy('rating', 'desc').limit(50).get()).docs.map(d => [d.id === id, d.data()]) };
+  };
+  const onSite = async () => {
+    const [A, U, F] = await Promise.all(['app', 'auth', 'firestore-lite'].map(m => import(SDK + m + '.js'))), app = A.initializeApp(FIREBASE), auth = U.getAuth(app), db = F.getFirestore(app);
+    await auth.authStateReady(); const key = p => auth.currentUser.uid + '_' + p.id, ref = p => F.doc(db, 'scores', key(p));
+    return {
+      // Скрытый номер игрока появляется только у тех, кто сам включил общую таблицу
+      push: async p => { if (!auth.currentUser) await U.signInAnonymously(auth); await F.setDoc(ref(p), { ...line(p), at: F.serverTimestamp() }); },
+      drop: async p => { if (auth.currentUser) await F.deleteDoc(ref(p)); },
+      top: async () => (await F.getDocs(F.query(F.collection(db, 'scores'), F.orderBy('rating', 'desc'), F.limit(50)))).docs.map(d => [!!auth.currentUser && !!P() && d.id === key(P()), d.data()]),
+    };
+  };
+  const open = () => ready = ready || (window.claude && window.claude.use ? inClaude() : onSite()).catch(e => { ready = null; throw e; });
+  const push = async p => { const o = await limit(open()); if (!o) return false; await limit(o.push(p)); return true; };
   return {
     push,
     later() { const p = P(); if (!p || !p.online) return; clearTimeout(timer); timer = setTimeout(() => push(p).catch(() => {}), 1500); },
-    async drop() { const o = await limit(open()); if (o) await limit(o.db.doc('scores/' + o.id).delete()); },
+    async drop(p) { clearTimeout(timer); const o = await limit(open()); if (o) await limit(o.drop(p)); },
     async top() {
-      const o = await limit(open()); if (!o) return null; const s = await limit(o.db.collection('scores').orderBy('rating', 'desc').limit(50).get());
-      return s.docs.map(d => { const v = d.data() || {}; return { me: d.id === o.id, name: Store.cleanName(v.name) || 'Игрок', ava: AVATARS.includes(v.ava) ? v.ava : 'penguin', hat: HATS.some(h => h[0] === v.hat) ? v.hat : '', rating: Math.max(0, Math.floor(+v.rating) || 0), stars: Math.max(0, Math.floor(+v.stars) || 0) }; });
+      const o = await limit(open()); if (!o) return null; const n = v => Math.max(0, Math.floor(+v) || 0);
+      return (await limit(o.top())).map(([me, v]) => ({ me, name: Store.cleanName((v || {}).name) || 'Игрок', ava: AVATARS.includes(v.ava) ? v.ava : 'penguin', hat: HATS.some(h => h[0] === v.hat) ? v.hat : '', rating: n(v.rating), stars: n(v.stars) }));
     },
   };
 })();
@@ -61,7 +75,7 @@ const SHEETS = {
     const l = Store.S.list.map(p => ({ p, name: p.name, ava: p.ava, hat: p.hat, rating: Store.rating(p), stars: Store.starsOf(p) })).sort((a, b) => b.rating - a.rating), on = boardTab === 'online';
     return { title: 'Рейтинг', html: `<div class="tabs"><button data-do="tab:local" aria-pressed="${!on}">Это устройство</button><button data-do="tab:online" aria-pressed="${on}">Общий</button></div>
       <ol class="board" id="board">${on ? '<li class="note">Загружаю таблицу…</li>' : l.map((q, i) => row(q, i, q.p === P())).join('')}</ol>
-      ${on ? `<label class="switch"><input type="checkbox" id="online" ${P().online ? 'checked' : ''}><span>Показывать меня в общей таблице<small>Имя, герой и рейтинг увидят все, кому открыта эта страница</small></span></label>` : '<p class="note">Рейтинг растёт за звёзды, задания дня, рекорд марафона и награды. Чем дальше уровень, тем дороже его звёзды.</p>'}`,
+      ${on ? `<label class="switch"><input type="checkbox" id="online" ${P().online ? 'checked' : ''}><span>Показывать меня в общей таблице<small>Имя, герой и рейтинг увидят все, кто открывает игру</small></span></label>` : '<p class="note">Рейтинг растёт за звёзды, задания дня, рекорд марафона и награды. Чем дальше уровень, тем дороже его звёзды.</p>'}`,
       after: on ? loadBoard : null };
   },
   ach: () => ({ title: `Награды: ${P().ach.length} из ${Store.ACH.length}`, html: `<ul class="ach">${Store.ACH.map(([id, n, d]) => { const y = P().ach.includes(id); return `<li class="${y ? 'yes' : ''}">${y ? ICON.star : ICON.lock}<span><strong>${n}</strong><small>${d}</small></span></li>`; }).join('')}</ul><p class="note">За каждую награду дают 20 монет и 25 очков рейтинга.</p>` }),
@@ -77,18 +91,18 @@ const SHEETS = {
 const loadBoard = async () => {
   let l; try { l = await Online.top(); } catch (e) { l = undefined; }
   const b = $('board'); if (!b || sheetId !== 'top' || boardTab !== 'online') return;
-  b.innerHTML = l === null ? '<li class="note">Общая таблица работает на странице игры в Claude, если войти в аккаунт. Здесь доступен рейтинг этого устройства.</li>' : !l ? '<li class="note">Таблица не загрузилась. Проверь интернет и открой её ещё раз.</li>' : l.length ? l.map((p, i) => row(p, i, p.me)).join('') : '<li class="note">Здесь пока пусто. Включи переключатель ниже и стань первым.</li>';
+  b.innerHTML = l === null ? '<li class="note">Чтобы открыть общую таблицу, войди в аккаунт Claude.</li>' : !l ? '<li class="note">Таблица не загрузилась. Проверь интернет и открой её ещё раз.</li>' : l.length ? l.map((p, i) => row(p, i, p.me)).join('') : '<li class="note">Здесь пока пусто. Включи переключатель ниже и стань первым.</li>';
   if (l === null) { const o = $('online'); if (o) o.closest('label').hidden = true; }
 };
 
 const applySettings = () => { const s = Store.S.set; calm = prefersCalm || s.calm; sun.castShadow = s.shadow; document.body.dataset.pad = s.pad; };
 const DO = {
   open: id => openSheet(id), tab: t => { boardTab = t; openSheet('top'); }, use: id => { Store.S.cur = Store.S.list.find(p => p.id === id) || P(); Store.save(); showHub(); openSheet('profile'); },
-  del: () => { if (P().online) Online.drop().catch(() => {}); Store.remove(P().id); showHub(); openSheet(P() ? 'profile' : 'hello'); },
+  del: () => { if (P().online) Online.drop(P()).catch(() => {}); Store.remove(P().id); showHub(); openSheet(P() ? 'profile' : 'hello'); },
   hat: id => { const p = P(); if (p.hats.includes(id)) p.hat = id; else { const a = Store.buy(p, id); if (!a) return; SND.coin(); celebrate(a); } Store.save(); Online.later(); if (!cur) showHub(); openSheet('hats'); },
   marathon: () => { closeSheet(); startMarathon(); }, pad: v => { Store.S.set.pad = v; Store.save(); applySettings(); openSheet('set'); if (cur) resize(); },
   copy: async () => { const c = Store.exportCode(P()); $('code').value = c; try { await navigator.clipboard.writeText(c); $('codeMsg').textContent = 'Код скопирован.'; } catch (e) { $('code').select(); $('codeMsg').textContent = 'Код в поле выше: скопируй его вручную.'; } },
-  import: () => { const p = Store.importCode($('code').value); if (!p) { $('codeMsg').textContent = 'Код не подошёл. Скопируй его целиком, без лишних символов.'; return; } showHub(); openSheet('profile'); toast(`Профиль загружен: ${p.name}`); },
+  import: () => { const had = Store.S.list.map(p => p.id), p = Store.importCode($('code').value); if (!p) { $('codeMsg').textContent = 'Код не подошёл. Скопируй его целиком, без лишних символов.'; return; } if (!had.includes(p.id)) { p.online = false; Store.save(); } showHub(); openSheet('profile'); toast(`Профиль загружен: ${p.name}`); },
 };
 sheet.addEventListener('click', e => {
   if (e.target === sheet) { if (!$('sx').hidden) closeSheet(); return; }
@@ -105,5 +119,5 @@ sheet.addEventListener('submit', e => {
 sheet.addEventListener('input', e => { const k = e.target.id, s = Store.S.set; if (k === 'set-sfx') s.sfx = +e.target.value; if (k === 'set-mus') { s.mus = +e.target.value; Music.start(); } Store.save(); });
 sheet.addEventListener('change', async e => {
   const k = e.target.id, s = Store.S.set; if (k === 'set-sfx') SND.towers(); if (k === 'set-shadow') s.shadow = e.target.checked; if (k === 'set-calm') s.calm = e.target.checked; applySettings(); Store.save();
-  if (k === 'online') { const p = P(), on = e.target.checked; e.target.disabled = true; try { if (on) { if (!await Online.push(p)) throw new Error('no db'); } else await Online.drop(); p.online = on; Store.save(); } catch (err) { toast('Не получилось связаться с общей таблицей'); } if (sheetId === 'top') openSheet('top'); }
+  if (k === 'online') { const p = P(), on = e.target.checked; e.target.disabled = true; try { if (on) { if (!await Online.push(p)) throw new Error('no db'); } else await Online.drop(p); p.online = on; Store.save(); } catch (err) { toast('Не получилось связаться с общей таблицей'); } if (sheetId === 'top') openSheet('top'); }
 });
